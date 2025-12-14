@@ -9,24 +9,24 @@ async function getPathToRoot(db: any, targetId: number) {
 	const pathQuery = sql`
         WITH RECURSIVE path_cte AS (
             -- Anchor Member: Select node target
-            SELECT
-                id,
-                name,
-                "parentId",
-                1 AS level
-            FROM ${nodes}
-            WHERE id = ${targetId}
+			SELECT
+				id,
+				name,
+				parent_id,
+				1 AS level
+			FROM ${nodes}
+			WHERE id = ${targetId}
 
             UNION ALL
 
             -- Recursive Member: Select parent node
-            SELECT
-                p.id,
-                p.name,
-                p."parentId",
-                c.level + 1 AS level
-            FROM ${nodes} AS p
-            JOIN path_cte AS c ON p.id = c."parentId"
+			SELECT
+				p.id,
+				p.name,
+				p.parent_id,
+				c.level + 1 AS level
+			FROM ${nodes} AS p
+			JOIN path_cte AS c ON p.id = c.parent_id
         )
         SELECT
             id,
@@ -35,7 +35,20 @@ async function getPathToRoot(db: any, targetId: number) {
         ORDER BY level DESC; -- Mengurutkan dari Root (level tertinggi) ke Target (level terendah)
     `;
 
-	return await db.execute(pathQuery);
+	const path = await db.execute(pathQuery);
+
+	function removeExt(filename: string) {
+		const lastDotIndex = filename.lastIndexOf(".");
+		if (lastDotIndex > 0 && lastDotIndex < filename.length - 1) {
+			const lastSlashIndex = filename.lastIndexOf("/");
+			return filename.slice(0, lastSlashIndex === -1 ? 0 : lastSlashIndex);
+		}
+		return filename;
+	}
+
+	const id = path.map((item: any) => item.id).join("/");
+	const name = path.map((item: any) => item.name).join("/");
+	return { id: removeExt(id), name: removeExt(name) };
 }
 
 const app = new Elysia()
@@ -47,6 +60,22 @@ const app = new Elysia()
 		return buildTree(allNodes);
 	})
 
+	.get("/folder/:id", async ({ db, params: { id } }) => {
+		const idNum = Number(id);
+		let path;
+		if (Number.isNaN(idNum)) {
+			return { code: 400, msg: "Invalid folder id" };
+		}
+
+		const folder = await db.query.nodes.findFirst({
+			where: eq(nodes.id, idNum),
+		});
+
+		if (folder?.parentId) path = await getPathToRoot(db, idNum);
+
+		return { folder, path };
+	})
+
 	.get(
 		"/folders/search",
 		async ({ db, query: { name } }) => {
@@ -54,25 +83,14 @@ const app = new Elysia()
 				return { code: 400, msg: "Query parameter 'name' is required" };
 			}
 
-			const target = await db.query.nodes.findFirst({
-				where: like(nodes.name, `%${name}%`),
+			const data = await db.query.nodes.findMany({
+				where: like(sql`lower(${nodes.name})`, `%${name.toLowerCase()}%`),
 			});
 
-			if (!target)
+			if (!data)
 				return { code: 404, msg: `Node with name '${name}' not found` };
 
-			const rawPath = await getPathToRoot(db, target.id);
-
-			const path = rawPath.map((node: any) => ({
-				id: node.id,
-				name: node.name,
-			}));
-
-			return {
-				targetId: target.id,
-				targetName: target.name,
-				path,
-			};
+			return { data };
 		},
 		{
 			query: t.Object({
